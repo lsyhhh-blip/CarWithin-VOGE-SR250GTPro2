@@ -1,0 +1,1187 @@
+diff --git a/App/CfmotoOutput.swift b/App/CfmotoOutput.swift
+index 2535870..5afb586 100644
+--- a/App/CfmotoOutput.swift
++++ b/App/CfmotoOutput.swift
+@@ -22,6 +22,10 @@ struct CfmotoProfile: Equatable {
+     var pxcVariant: PxcConnection.Variant = .standard
+     /// 覆盖探测/身份回包里的 packageName（部分亿连车机只认特定包名）。
+     var packageOverride: String? = nil
++    /// 无极（VOGE）仪表走独立的 VogeConnection 会话，不用 PXC 的探测/SN 流程。
++    var voge = false
++    /// 回给仪表尺寸的对齐粒度：DS625X 为 16，SR250GT Pro 二代这类面板传 2。
++    var vogeAlign = 2
+ 
+     static let fiveInch = CfmotoProfile(width: 800, height: 386, fps: 25, bitrate: 2_500_000, label: "春风 5 寸")
+     static let sixInch = CfmotoProfile(width: 1024, height: 515, fps: 30, bitrate: 4_500_000, label: "春风 6.2 寸")
+@@ -30,6 +34,9 @@ struct CfmotoProfile: Equatable {
+     var encodeHeight: Int { height % 2 == 0 ? height : height + 1 }
+     var sourceFPS: Int { max(30, fps) }
+     var title: String { "\(width)×\(height)" }
++    /// VOGE 会话使用的编码尺寸（偶数对齐，1024×500 保持原样）。
++    var vogeWidth: Int { width & ~1 }
++    var vogeHeight: Int { height % 2 == 0 ? height : height - 1 }
+ 
+     /// 极核 AE2 逻辑：只保证偶数，不按 16 对齐。
+     /// 800×386 → 800×386，1024×515 → 1024×516。
+@@ -102,7 +109,7 @@ final class CfmotoOutput {
+         /// 协商前用 profile 的默认值（5 寸 25 FPS / 2.5 Mbit/s），协商后用仪表报的 fps 换算。
+         private var effectiveFps: Int
+         private var effectiveBitrate: Int
+-        private var connection: PxcConnection?
++        private var connection: (any InstrumentVideoSession)?
+         private var decoder: TailingH264Decoder?
+         private var encoder: H264Encoder?
+         private var scaledBuffer: CVPixelBuffer?
+@@ -137,7 +144,8 @@ final class CfmotoOutput {
+             report("正在连接\(profile.label)仪表…")
+             DispatchQueue.global(qos: .userInitiated).async { [self] in
+                 var retryAttempt = 0
+-                let retryDelays = [1.5, 3.0, 5.0]
++                // VOGE 仪表掉线后会立刻重新接受回连，缩短首轮重试间隔，少一截黑屏。
++                let retryDelays = profile.voge ? [0.3, 0.8, 1.5, 3.0] : [1.5, 3.0, 5.0]
+                 var disconnectedSince: TimeInterval?
+                 let identityProvider: () throws -> TailingIdentity =
+                     profile.pxcVariant == .ns150la ? NS150LAIdentity.load : TailingIdentity.load
+@@ -153,12 +161,20 @@ final class CfmotoOutput {
+                         }
+                         attemptAddress = current
+                     }
+-                    let conn = PxcConnection(localIP: attemptAddress, targetIP: targetAddress,
+-                                             phone: phone, dashboard: profile.label,
+-                                             identityProvider: identityProvider,
+-                                             discoversEasyConn: profile.discoversEasyConn,
+-                                             variant: profile.pxcVariant,
+-                                             packageOverride: profile.packageOverride, log: onLog)
++                    let conn: any InstrumentVideoSession = profile.voge
++                        ? VogeConnection(localIP: attemptAddress, targetIP: targetAddress,
++                                         phone: phone, dashboard: profile.label,
++                                         pixelAlign: profile.vogeAlign,
++                                         initialSize: .init(width: profile.vogeWidth,
++                                                            height: profile.vogeHeight,
++                                                            fps: profile.fps),
++                                         log: onLog)
++                        : PxcConnection(localIP: attemptAddress, targetIP: targetAddress,
++                                        phone: phone, dashboard: profile.label,
++                                        identityProvider: identityProvider,
++                                        discoversEasyConn: profile.discoversEasyConn,
++                                        variant: profile.pxcVariant,
++                                        packageOverride: profile.packageOverride, log: onLog)
+                     guard installConnection(conn) else { break }
+                     do {
+                         try conn.start()
+@@ -169,7 +185,7 @@ final class CfmotoOutput {
+                             encodeHeight = size.height
+                             // 极核逻辑：用仪表报的 fps，码率按 2.5 Mbit/s @25 FPS 线性换算。
+                             // 例：仪表报 25 → 2.5 Mbit/s，报 30 → 3.0 Mbit/s。
+-                            effectiveFps = profile == .fiveInch ? size.fps : profile.fps
++                            effectiveFps = (profile == .fiveInch || profile.voge) ? size.fps : profile.fps
+                             effectiveBitrate = profile == .fiveInch ? CfmotoProfile.bitrate(for: size.fps) : profile.bitrate
+                             encoder?.invalidate()
+                             encoder = nil
+@@ -276,8 +292,8 @@ final class CfmotoOutput {
+             return true
+         }
+ 
+-        private func installConnection(_ next: PxcConnection) -> Bool {
+-            let previous: PxcConnection? = lock.withLock {
++        private func installConnection(_ next: any InstrumentVideoSession) -> Bool {
++            let previous: (any InstrumentVideoSession)? = lock.withLock {
+                 guard !cancelled else { return nil }
+                 let old = connection
+                 connection = next
+@@ -287,14 +303,14 @@ final class CfmotoOutput {
+             return active
+         }
+ 
+-        private func clearConnection(_ target: PxcConnection) {
++        private func clearConnection(_ target: any InstrumentVideoSession) {
+             lock.withLock {
+                 if connection === target { connection = nil }
+             }
+         }
+ 
+         private func closeCurrentConnection() {
+-            let current = lock.withLock { () -> PxcConnection? in
++            let current = lock.withLock { () -> (any InstrumentVideoSession)? in
+                 let old = connection
+                 connection = nil
+                 return old
+@@ -312,7 +328,7 @@ final class CfmotoOutput {
+         }
+ 
+         func cancel() {
+-            let current = lock.withLock { () -> PxcConnection? in
++            let current = lock.withLock { () -> (any InstrumentVideoSession)? in
+                 cancelled = true
+                 let old = connection
+                 connection = nil
+diff --git a/App/Info.plist b/App/Info.plist
+index 9475053..524800f 100644
+--- a/App/Info.plist
++++ b/App/Info.plist
+@@ -20,6 +20,8 @@
+ 	<string>21</string>
+ 	<key>LSRequiresIPhoneOS</key>
+ 	<true/>
++	<key>LSSupportsOpeningDocumentsInPlace</key>
++	<true/>
+ 	<key>NSAppTransportSecurity</key>
+ 	<dict>
+ 		<key>NSAllowsLocalNetworking</key>
+@@ -70,6 +72,8 @@
+ 		<string>audio</string>
+ 		<string>bluetooth-central</string>
+ 	</array>
++	<key>UIFileSharingEnabled</key>
++	<true/>
+ 	<key>UILaunchScreen</key>
+ 	<dict/>
+ 	<key>UISupportedInterfaceOrientations</key>
+diff --git a/App/InstrumentVideoSession.swift b/App/InstrumentVideoSession.swift
+new file mode 100644
+index 0000000..7b4e91a
+--- /dev/null
++++ b/App/InstrumentVideoSession.swift
+@@ -0,0 +1,34 @@
++import Foundation
++
++/// 逐帧拉流式仪表视频会话（春风 MotoPlay、无极 VOGE 等 PXC 家族共用）。
++///
++/// `CfmotoOutput` 只依赖这四个动作：握手到可投屏 → 等一帧请求 → 送一帧 H.264 → 健康检查。
++/// 各厂商差异全部下沉到各自的会话实现里。
++protocol InstrumentVideoSession: AnyObject {
++    /// 仪表协商出来、需要按此编码的画面尺寸。
++    var mediaSize: PxcConnection.MediaSize { get }
++
++    /// 监听端口、完成身份与媒体协商，返回时仪表已在逐帧拉画面。
++    func start() throws
++
++    /// 阻塞等到仪表下一次要帧。
++    func waitForH264Request() throws
++
++    /// 送一帧 Annex-B H.264（含 4 字节起始码）。
++    func sendH264(_ accessUnit: Data, keyframe: Bool) throws
++
++    /// 仪表拉帧但还没有新画面时回的空帧（按需实现的仪表才需要）。
++    func sendEmptyFrame() throws
++
++    /// 链路/协议错误抛出，正常时静默返回。
++    func checkHealth() throws
++
++    func close()
++}
++
++extension InstrumentVideoSession {
++    /// 默认不回空帧：VOGE 这类按帧拉流的仪表，空回会被当成会话异常。
++    func sendEmptyFrame() throws {}
++}
++
++extension PxcConnection: InstrumentVideoSession {}
+diff --git a/App/MotorcycleProfile.swift b/App/MotorcycleProfile.swift
+index f9944a4..56a5e93 100644
+--- a/App/MotorcycleProfile.swift
++++ b/App/MotorcycleProfile.swift
+@@ -2,8 +2,10 @@ import Foundation
+ 
+ /// Stable IDs are saved independently of menu order.
+ enum MotorcycleProfile: String, CaseIterable {
+-    case cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550
++    case cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, vogeDS625X, zontes368E, zontes368G, zontes703RR, qjSRT550
+     case kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, koveInstrument, ns150la, sundiroNS125LA, ns150gx25
++    /// 无极 26 款 SR250GT Pro 二代：VOGE 专属会话，画面 1024×500，其余参数沿用 DS625X 7 寸。
++    case vogeSR250GTPro2
+     case zongshenRT150E, kove450RRManIsland2, shouqu5, shouqu62, shouqu5JPEG
+ 
+     case kove650, qjSaisai600RS, cfmoto500SR, vogeSR150C, kove800XEasyConn, kove800XTravel24, kove450R, kove450RR, kove450RRHighPerf
+@@ -38,11 +40,13 @@ enum MotorcycleProfile: String, CaseIterable {
+             .cfmoto500SR: "春风 500SR", .vogeSR150C: "无极 SR150C",
+             .kove800XHard: "凯越 800X 硬汉", .kove800XEasyConn: "凯越 800X（23 款旅行版）", .kove800XTravel24: "凯越 800X（24 款旅行版）",
+             .kove450R: "凯越 450R（曼岛一代）", .kove450RR: "凯越 450RR（曼岛二代）",
+-            .kove450RRHighPerf: "凯越 450RR 高性能版", .kove450RRManIsland2: "凯越 450RR 曼岛Ⅱ"]
++            .kove450RRHighPerf: "凯越 450RR 高性能版", .kove450RRManIsland2: "凯越 450RR 曼岛Ⅱ",
++            .vogeDS625X: "无极 DS625X 7 寸", .vogeSR250GTPro2: "无极 26款 SR250GT Pro 二代"]
+         return CWL(names[self]!)
+     }
+     var menuTitle: String { self == .shouqu || self == .kove625X || self == .ns150gx25 ? title : title + CWL("（实验）") }
+     var width: Int {
++        if self == .vogeDS625X || self == .vogeSR250GTPro2 { return 1024 }
+         if self == .kove800XHard { return 592 }
+         if self == .shouqu5JPEG { return 800 }
+         if let shouquVideoSize { return shouquVideoSize.width }
+@@ -50,6 +54,8 @@ enum MotorcycleProfile: String, CaseIterable {
+         case .kove450Rally: return 1280; case .kove800X: return 600; case .ns150la: return 896; case .ns150gx25: return 1600; default: return 1280 }
+     }
+     var height: Int {
++        if self == .vogeDS625X { return 608 }
++        if self == .vogeSR250GTPro2 { return 500 }
+         if self == .kove800XHard { return 800 }
+         if self == .shouqu5JPEG { return 480 }
+         if let shouquVideoSize { return shouquVideoSize.height }
+@@ -76,6 +82,12 @@ enum MotorcycleProfile: String, CaseIterable {
+     var usesEryaPorts: Bool { transport == .erya || transport == .kove450RRH264 }
+     var byteCatBLE: Bool { self == .kove450Rally }
+     var detail: String {
++        if self == .vogeDS625X {
++            return CWL("VOGE 专属会话 · H.264 · 1024×608 · 30 FPS · 4.0 Mbit/s · 实际尺寸以仪表 0x20020 为准")
++        }
++        if self == .vogeSR250GTPro2 {
++            return CWL("VOGE 专属会话 · H.264 · 1024×500 · 30 FPS · 4.0 Mbit/s · 实际尺寸以仪表 0x20020 为准")
++        }
+         if self == .shouqu62 { return "H.264 · TCP 10920" }
+         if self == .shouqu5JPEG { return "JPEG · TCP 10710" }
+         if shouquVideoSize != nil { return CWL("H.264 · 跟随仪表尺寸") }
+@@ -92,6 +104,9 @@ enum MotorcycleProfile: String, CaseIterable {
+         }
+     }
+     var instructions: String {
++        if self == .vogeDS625X || self == .vogeSR250GTPro2 {
++            return CWL("协议与 DS625X 一致（VogeConnection），画面按本车型尺寸输出。三步：① iPhone 在系统设置里连上仪表广播的 Wi-Fi；② 仪表打开「手机互联」页面；③ 回来启动 CarPlay。IP 留空按本机网段 .1 推断。")
++        }
+         if self == .kove800XHard { return CWL("加入仪表 Wi-Fi 后启动 CarPlay，再按仪表 ESC 键进入投屏页。使用 iPhone 操作，声音由 iPhone 或蓝牙设备输出。") }
+         if self == .kove450RRManIsland2 {
+             return CWL("请停车并退出凯越官方 App，加入仪表 Wi-Fi，在仪表打开互联页面后启动 CarPlay。默认 IP 为 192.168.13.1，视频端口为 11111，控制端口为 11113。请使用 iPhone 操作，声音由 iPhone 或蓝牙设备输出。如投屏异常中断，请重新启动 CarPlay。")
+@@ -126,6 +141,11 @@ enum MotorcycleProfile: String, CaseIterable {
+         return text
+     }
+     var pxcProfile: CfmotoProfile {
++        if self == .vogeDS625X || self == .vogeSR250GTPro2 {
++            return .init(width: width, height: height, fps: 30, bitrate: 4_194_304,
++                         label: title, voge: true,
++                         vogeAlign: self == .vogeSR250GTPro2 ? 2 : 16)
++        }
+         if self == .zongshenRT150E {
+             return .init(width: 480, height: 720, fps: 24, bitrate: 4_194_304,
+                          label: title, discoversEasyConn: true, pxcVariant: .ns125la,
+diff --git a/App/ReceiverViewController.swift b/App/ReceiverViewController.swift
+index bb915a5..4022761 100644
+--- a/App/ReceiverViewController.swift
++++ b/App/ReceiverViewController.swift
+@@ -341,9 +341,11 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+         case kove800XHard = 46
+         case shouqu5 = 47, shouqu62 = 48
+         case shouqu5JPEG = 49
++        case vogeDS625X = 50, vogeSR250GTPro2 = 51
+         // Display order is independent of the persisted raw values above.
+-        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoAE5i, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .shouqu5, .shouqu5JPEG, .shouqu62, .ns150la, .sundiroNS125LA, .ns150gx25, .zongshenRT150E, .zxmoto25, .zxmoto26, .benelliTRK, .vogeDS800X, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .moriniXCape1200, .kove450Rally, .kove800X, .kove650, .qjSaisai450, .qjSaisai600RS, .cfmoto500SR, .vogeSR150C, .kove800XEasyConn, .kove800XTravel24, .kove450R, .kove450RR, .kove450RRHighPerf, .kove450RRManIsland2, .kove800XHard]
+-        var menuIndex: Int { Self.menuOrder.firstIndex(of: self)! }
++        static let menuOrder: [Self] = [.browser, .carLife, .airPlay, .ninebot43, .ninebot, .ninebotSeven, .tailing, .zeeho, .zeehoAE5i, .zeehoSEPlus, .zeehoAE2, .zeehoAE4i, .cfmoto5, .cfmoto62, .cfmoto700MT, .cfmoto800MT, .cfmoto675SRR, .shouqu, .shouqu5, .shouqu5JPEG, .shouqu62, .ns150la, .sundiroNS125LA, .ns150gx25, .zongshenRT150E, .zxmoto25, .zxmoto26, .benelliTRK, .vogeDS800X, .vogeDS625X, .vogeSR250GTPro2, .zontes368E, .zontes368G, .zontes703RR, .qjSRT550, .kove625X, .moriniXCape1200, .kove450Rally, .kove800X, .kove650, .qjSaisai450, .qjSaisai600RS, .cfmoto500SR, .vogeSR150C, .kove800XEasyConn, .kove800XTravel24, .kove450R, .kove450RR, .kove450RRHighPerf, .kove450RRManIsland2, .kove800XHard]
++        /// 必须容错：新增车型一旦漏进 menuOrder，原来的强解包会在启动时直接闪退。
++        var menuIndex: Int { Self.menuOrder.firstIndex(of: self) ?? 0 }
+         var isZXMoto: Bool { self == .zxmoto25 || self == .zxmoto26 }
+         var zxmotoPresetAddress: String? {
+             switch self {
+@@ -399,6 +401,8 @@ final class ReceiverViewController: UIViewController, CLLocationManagerDelegate
+             case .cfmoto675SRR: return .cfmoto675SRR
+             case .benelliTRK: return .benelliTRK
+             case .vogeDS800X: return .vogeDS800X
++            case .vogeDS625X: return .vogeDS625X
++            case .vogeSR250GTPro2: return .vogeSR250GTPro2
+             case .zontes368E: return .zontes368E
+             case .zontes368G: return .zontes368G
+             case .zontes703RR: return .zontes703RR
+@@ -2561,7 +2565,7 @@ extension ReceiverViewController {
+             (CWL("本田"), [.ns150la, .sundiroNS125LA, .ns150gx25]),
+             (CWL("赛科龙"), [.zongshenRT150E]),
+             (CWL("张雪"), [.zxmoto25, .zxmoto26]),
+-            (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS800X, .vogeSR150C]),
++            (CWL("贝纳利"), [.benelliTRK]), (CWL("无极"), [.vogeDS800X, .vogeDS625X, .vogeSR250GTPro2, .vogeSR150C]),
+             (CWL("升仕"), [.zontes368E, .zontes368G, .zontes703RR]),
+             (CWL("钱江"), [.qjSRT550, .qjSaisai450, .qjSaisai600RS]),
+             (CWL("凯越"), [.kove625X, .kove650, .kove450Rally, .kove450R, .kove450RR, .kove450RRManIsland2, .kove450RRHighPerf, .kove800X, .kove800XEasyConn, .kove800XTravel24, .kove800XHard]),
+diff --git a/App/TailingSocket.swift b/App/TailingSocket.swift
+index 1179902..79d57a4 100644
+--- a/App/TailingSocket.swift
++++ b/App/TailingSocket.swift
+@@ -101,6 +101,34 @@ final class TailingSocket: @unchecked Sendable {
+         }
+     }
+ 
++    /// 接受任意来源的连接，并回报对端 IPv4 点分字符串。
++    /// VOGE 仪表作为热点时，回连来源不一定是事先 guessed 的网关地址，硬按 IP 过滤会把会话静默丢掉。
++    func acceptAny() throws -> (socket: TailingSocket, peer: String) {
++        let fd = try duplicate()
++        defer { release(fd) }
++        while true {
++            try wait(fd, events: Int16(POLLIN), deadline: nil, operation: CWL("等待仪表连接"))
++            var address = sockaddr_in()
++            var length = socklen_t(MemoryLayout<sockaddr_in>.size)
++            let accepted = withUnsafeMutablePointer(to: &address) {
++                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.accept(fd, $0, &length) }
++            }
++            if accepted < 0 {
++                if errno == EAGAIN || errno == EINTR { continue }
++                throw TailingError.system(CWL("接受 TCP"), errno)
++            }
++            guard address.sin_family == sa_family_t(AF_INET) else {
++                Darwin.close(accepted)
++                continue
++            }
++            let raw = UInt32(bigEndian: address.sin_addr.s_addr)
++            let peer = "\((raw >> 24) & 0xFF).\((raw >> 16) & 0xFF).\((raw >> 8) & 0xFF).\(raw & 0xFF)"
++            let socket = TailingSocket(accepted)
++            do { try Self.configure(accepted); return (socket, peer) }
++            catch { socket.close(); throw error }
++        }
++    }
++
+     func readExactly(_ count: Int, timeout: TimeInterval? = 10, waitForFirstByte: Bool = false) throws -> Data {
+         guard count >= 0, count <= 8 * 1_024 * 1_024 else {
+             throw TailingError.protocolFailure(CWL("TCP 读取长度异常"))
+@@ -205,6 +233,13 @@ final class TailingSocket: @unchecked Sendable {
+         var enabled: Int32 = 1
+         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled, socklen_t(MemoryLayout<Int32>.size))
+         _ = setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, socklen_t(MemoryLayout<Int32>.size))
++        // 车机热点链路常被中间设备做空闲回收：开 keepalive 让内核定期探测，
++        // 既能把 NAT/AP 的空闲表项续上，也能在仪表真的掉线时尽快报错而不是挂 20 秒。
++        var keepAlive: Int32 = 1
++        _ = setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &keepAlive, socklen_t(MemoryLayout<Int32>.size))
++        var keepIdle: Int32 = 8
++        _ = setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &keepIdle, socklen_t(MemoryLayout<Int32>.size))
++
+     }
+ 
+     private static func bind(_ fd: Int32, ip: String, port: UInt16) throws {
+diff --git a/App/VogeConnection.swift b/App/VogeConnection.swift
+new file mode 100644
+index 0000000..de69708
+--- /dev/null
++++ b/App/VogeConnection.swift
+@@ -0,0 +1,812 @@
++import Foundation
++
++/// 无极 VOGE DS625X 七寸 TFT 仪表（亿连 EasyConn / PXC + RV 投屏）会话。
++///
++/// 协议来自 Android 端「极享」在实车上跑通的实现（carbit-probe），
++/// 对应仓库里的《VOGE投屏协议-iOS移植说明.md》。与春风 MotoPlay 同族，差别有六条：
++///
++/// 1. **先敲门再等回连**：手机主动连仪表 10930 发 `0x70000010` 唤醒帧；仪表应答后自己回连 10922/10921/10920（不敲门仪表不动，2026-11-27 实机日志验证）；
++/// 2. `package` 必须是 `com.caigetuxun.app.gugu`，用官方无极包名会直接吃 `AUTH_FAIL`；
++/// 3. `encryptedHUID` 是**固定 UUID 的私钥加密**（不是仪表 HUID），密钥对必须持久化；
++/// 4. `0x103E0 CHECK_SN` 之后必须补发 `0x20480 {"page":1}`，否则仪表一直挂在车机页；
++/// 5. `0x20000` 之后每 3 秒重发一次 `0x20020` 画面参数；
++/// 6. 10920 上每个 `0x0072` 必须立刻回一帧，队列空就**原样重发上一帧**（空回会让仪表重连）。
++///
++/// 前置条件（这条决定整条路线成立与否）：仪表本身要广播普通 Wi-Fi 热点，
++/// iPhone 用系统设置连上后拿到同网段地址。iOS 没有 Wi-Fi Direct，只能这么走。
++final class VogeConnection: InstrumentVideoSession, @unchecked Sendable {
++
++    /// 仪表侧的固定参数。`huid` 是仪表用我们的公钥解密后要比对的值，必须换成实车抓到的。
++    enum Identity {
++        static let package = "com.caigetuxun.app.gugu"
++        static let fingerprint = "V:1.3.4(50)-voge-release"
++        static let huid = "CARBIT-EXAMPLE-UUID"
++        static let displayWidth = 1280
++        static let displayHeight = 720
++        static let displayRotation = 1
++    }
++
++    private enum Port {
++        static let control: UInt16 = 10922
++        static let media: UInt16 = 10921
++        static let video: UInt16 = 10920
++        /// 手机 → 仪表 的 mDNS 唤醒口。仪表先被敲醒，才会回连上面三个口。
++        static let probe: UInt16 = 10930
++    }
++
++    private enum Command {
++        static let connect: UInt32 = 0x10000
++        static let clientInfo: UInt32 = 0x10010
++        static let checkSN: UInt32 = 0x103E0
++        static let queryTime: UInt32 = 0x10450
++        static let authHuid: UInt32 = 0x30010
++        static let mirrorStart: UInt32 = 0x30020
++        static let heartbeat: UInt32 = 0x70000000
++        static let authFailure: UInt32 = 0x80000010
++        static let wakeProbe: UInt32 = 0x70000010
++        static let wakeProbeAck: UInt32 = 0x70000011
++
++        static let configCapture: UInt16 = 0x0010
++        static let mediaHeartbeat: UInt16 = 0x0040
++        static let dataStart: UInt16 = 0x0070
++        static let dataNext: UInt16 = 0x0072
++    }
++
++    private let localIP: String
++    private var targetIP: String
++    private let phone: TailingPhoneInfo
++    private let dashboard: String
++    private let identityProvider: () throws -> TailingIdentity
++    private let log: (String) -> Void
++
++    private let condition = NSCondition()
++    private var resources: [TailingSocket] = []
++    private var timers: [DispatchSourceTimer] = []
++    private var closed = false
++    private var failure: Error?
++    private var identity: TailingIdentity?
++    private var video: TailingSocket?
++    private var configured = false
++    private var mediaStarted = false
++    private var frameRequested = false
++    private var negotiated = PxcConnection.MediaSize(width: 1024, height: 608, fps: 30)
++    /// 本机希望投给仪表的画面尺寸：仪表要的尺寸不能超过它。
++    private var desiredSize = PxcConnection.MediaSize(width: 1024, height: 608, fps: 30)
++    private var lastPayload: Data?
++    private var framesSent = 0
++    private var polls = 0
++    /// 每来一次 0x0072 加一；`answeredThrough` 记录已回帧到哪一次，用于空回看门狗。
++    private var pollGeneration = 0
++    /// 心跳连续失败计数：仪表偶发一次写超时不代表链路已死。
++    private var heartbeatStrikes = 0
++    private var rescueScheduled = false
++    /// 控制通道（10922）掉线标记：只要图像通道还在出帧，就不拆整个会话。
++    private var controlDown = false
++    /// 当前在用的控制连接；旧连接上的心跳/画面参数定时器据此自动停手。
++    private var control: TailingSocket?
++    /// 控制掉线后补敲仪表的次数（只在图像还在出时用，用来把 10922 拉回来）。
++    private var controlRescueAttempts = 0
++    /// 上一次成功送帧的时刻（systemUptime），图像断流看门狗用。
++    private var lastFrameAt = ProcessInfo.processInfo.systemUptime
++    private var answeredThrough = 0
++    private let scheduler = DispatchQueue(label: "CarWithin.voge.scheduler")
++
++    /// 回给仪表尺寸的对齐粒度：DS625X 是 16，1024×520 这类面板传 2。
++    private let pixelAlign: Int
++
++    init(localIP: String, targetIP: String, phone: TailingPhoneInfo, dashboard: String,
++         pixelAlign: Int = 16, initialSize: PxcConnection.MediaSize = .init(width: 1024, height: 608, fps: 30),
++         identityProvider: @escaping () throws -> TailingIdentity = TailingIdentity.load,
++         log: @escaping (String) -> Void) {
++        self.localIP = localIP
++        self.targetIP = targetIP
++        self.phone = phone
++        self.dashboard = dashboard
++        self.pixelAlign = max(pixelAlign, 2)
++        self.negotiated = initialSize
++        self.desiredSize = initialSize
++        self.identityProvider = identityProvider
++        self.log = log
++    }
++
++    var mediaSize: PxcConnection.MediaSize {
++        condition.lock(); defer { condition.unlock() }
++        return negotiated
++    }
++
++    // MARK: - 启动
++
++    func start() throws {
++        do {
++            let loaded = try identityProvider()
++            condition.lock()
++            identity = loaded
++            if targetIP.isEmpty { targetIP = PxcConnection.gateway(for: localIP) ?? "" }
++            let target = targetIP
++            condition.unlock()
++            guard !target.isEmpty, target != localIP else {
++                throw TailingError.protocolFailure(CWL("未找到仪表地址：请先加入仪表 Wi-Fi，或在设置里填写仪表 IP"))
++            }
++
++            var listeners: [(UInt16, TailingSocket)] = []
++            for port in [Port.control, Port.media, Port.video] {
++                let server = try tracked(TailingSocket.create())
++                try server.listen(localIP: localIP, port: port)
++                listeners.append((port, server))
++            }
++            for (port, server) in listeners {
++                DispatchQueue.global(qos: .userInitiated).async { [self] in accept(server, port: port) }
++            }
++            log("\(dashboard) 已监听 \(localIP):\(Port.control)/\(Port.media)/\(Port.video)，开始敲仪表 \(target):\(Port.probe) 唤醒（仪表在「手机互联」页等敲门）")
++            startVideoWatchdog()
++            DispatchQueue.global(qos: .userInitiated).async { [self] in probeLoop(target: target) }
++
++            condition.lock()
++            defer { condition.unlock() }
++            let deadline = Date().addingTimeInterval(45)
++            while !closed && failure == nil && (video == nil || !configured || !mediaStarted) {
++                if !condition.wait(until: deadline) {
++                    throw TailingError.timeout("仪表未完成回连与媒体协商：控制=\(video != nil) 配置=\(configured) 开流=\(mediaStarted)。请确认 iPhone 已连上仪表热点、仪表停在手机互联页面")
++                }
++            }
++            try checkLocked()
++            log("\(dashboard) 媒体协商完成 \(negotiated.width)×\(negotiated.height)@\(negotiated.fps)，等待逐帧拉取")
++        } catch {
++            close()
++            throw error
++        }
++    }
++
++    // MARK: - 唤醒仪表（10930）
++
++    /// 敲门：连仪表 10930 发 `0x70000010`，体为 `{"phoneType":"Android","packageName":"…"}`。
++    /// 仪表回 `0x70000011` 后才会反连 10922/10921/10920，同时它借这次 TCP 的源地址学到手机 IP。
++    /// 包名先试官方无极 App，再试咕咕行（`0x10011` 里用的是后者）。
++    private func probeLoop(target: String) {
++        let packages = ["com.jczy.voge", Identity.package]
++        var attempt = 0
++        var index = 0
++        var lastAck = -Double.infinity
++        while true {
++            condition.lock()
++            let finished = closed || (video != nil && configured && mediaStarted)
++            let broken = failure != nil
++            condition.unlock()
++            if finished || broken { break }
++            // 仪表刚应答过就别再敲：它正在回连 + 走握手，重复敲门只会把它自己打乱。
++            let uptime = ProcessInfo.processInfo.systemUptime
++            if uptime - lastAck < 12 {
++                Thread.sleep(forTimeInterval: 0.8)
++                continue
++            }
++            attempt += 1
++            let package = packages[index % packages.count]
++            index += 1
++            do {
++                let socket = try TailingSocket.create()
++                defer { socket.close() }
++                try socket.connect(localIP: localIP, remoteIP: target, port: Port.probe, timeout: 2)
++                let body = try TailingProtocol.json(["phoneType": "Android", "packageName": package])
++                try socket.write(TailingProtocol.control(Command.wakeProbe, payload: body))
++                let reply = try TailingProtocol.readControl { try socket.readExactly($0, timeout: 3) }
++                let text = String(data: reply.payload, encoding: .utf8) ?? ""
++                if reply.command == Command.wakeProbeAck {
++                    lastAck = ProcessInfo.processInfo.systemUptime
++                    log("\(dashboard) 敲门#\(attempt) \(package) → 仪表应答 0x70000011 \(text)，等它回连")
++                } else {
++                    log("\(dashboard) 敲门#\(attempt) \(package) → 0x\(String(format: "%08x", reply.command)) \(text)")
++                }
++            } catch {
++                log("\(dashboard) 敲门#\(attempt) \(target):\(Port.probe) \(package) 失败：\(error.localizedDescription)")
++            }
++            Thread.sleep(forTimeInterval: 2.5)
++        }
++    }
++
++    private func accept(_ server: TailingSocket, port: UInt16) {
++        do {
++            while true {
++                let accepted = try server.acceptAny()
++                let socket = try tracked(accepted.socket)
++                log("\(dashboard) ★ 仪表回连 TCP\(port)（来源 \(accepted.peer)）")
++                if port == Port.video {
++                    condition.lock()
++                    let duplicate = video != nil
++                    if !duplicate { video = socket; lastFrameAt = ProcessInfo.processInfo.systemUptime }
++                    condition.broadcast()
++                    condition.unlock()
++                    if duplicate { release(socket); continue }
++                }
++                DispatchQueue.global(qos: .userInitiated).async { [self] in
++                    do {
++                        if port == Port.control { try controlLoop(socket) }
++                        else if port == Port.media { try mediaLoop(socket) }
++                        else { try videoLoop(socket) }
++                    } catch {
++                        if let tailing = error as? TailingError, case .closed = tailing {
++                            log("\(dashboard) TCP\(port) 已断开")
++                        } else if Self.isReadTimeout(error) {
++                            // 仪表侧偶尔会短暂卡顿（它的 UI 线程忙），读超时并不等于会话已断。
++                            // 以前这里直接拆掉整个会话，实车就是「画面断几秒又自己回来」。
++                            // 现在只回收这一条链路，其余通道和 CarPlay 会话保持不动，等仪表自己回连。
++                            log("\(dashboard) TCP\(port) 读取超时，保持会话等待仪表重新回连")
++                            if port == Port.control, self.hasVideo() {
++                                // 实车日志：10922 卡死之后 10920 还在出帧，画面根本没黑，不该拆会话。
++                                self.markControlDown(reason: "读取超时")
++                            } else if port == Port.control || port == Port.video {
++                                scheduleLinkRescue()
++                            }
++                        } else {
++                            log("\(dashboard) TCP\(port) 链路中断：\(error.localizedDescription)")
++                            if port == Port.control, self.hasVideo() {
++                                self.markControlDown(reason: error.localizedDescription)
++                            } else if port != Port.media {
++                                fail(error)
++                            }
++                        }
++                        if port == Port.video {
++                            // 图像通道结束就清掉占位，否则仪表重新回连 10920 会被当成重复连接丢掉。
++                            condition.lock()
++                            if video === socket { video = nil }
++                            condition.broadcast()
++                            condition.unlock()
++                        }
++                    }
++                    release(socket)
++                }
++            }
++        } catch { fail(error) }
++    }
++
++    /// 区分「仪表暂时卡顿导致读超时」和「链路真的断了」。
++    private static func isReadTimeout(_ error: Error) -> Bool {
++        guard let tailing = error as? TailingError else { return false }
++        switch tailing {
++        case .timeout: return true
++        case .system(let text, let code): return code == 60 && text.contains("接收 TCP")
++        default: return false
++        }
++    }
++
++    /// 读超时后补敲一次门，让仪表重新回连 10922/10920；只敲一次，避免把它打乱。
++    private func scheduleLinkRescue() {
++        condition.lock()
++        let skip = rescueScheduled || closed
++        if !skip { rescueScheduled = true }
++        condition.unlock()
++        guard !skip else { return }
++        scheduler.asyncAfter(deadline: .now() + 2.0) { [weak self] in
++            guard let self else { return }
++            self.condition.lock()
++            self.rescueScheduled = false
++            let active = !self.closed
++            let target = self.targetIP
++            self.condition.unlock()
++            guard active else { return }
++            self.log("\(self.dashboard) 链路读超时后补敲一次仪表，等它回连")
++            self.knockOnce(target: target)
++        }
++    }
++
++    /// 单个包名敲门，失败换下一个，不做循环。`quiet` 时失败不写日志（预期内的拒绝不该刷屏）。
++    @discardableResult
++    private func knockOnce(target: String, quiet: Bool = false) -> Bool {
++        for package in ["com.jczy.voge", Identity.package] {
++            do {
++                let socket = try TailingSocket.create()
++                defer { socket.close() }
++                try socket.connect(localIP: localIP, remoteIP: target, port: Port.probe, timeout: 2)
++                let body = try TailingProtocol.json(["phoneType": "Android", "packageName": package])
++                try socket.write(TailingProtocol.control(Command.wakeProbe, payload: body))
++                let reply = try TailingProtocol.readControl { try socket.readExactly($0, timeout: 3) }
++                if reply.command == Command.wakeProbeAck {
++                    log("\(dashboard) 补敲门 \(package) → 仪表应答，等待回连")
++                    return true
++                }
++            } catch {
++                if !quiet {
++                    log("\(dashboard) 补敲门 \(target):\(Port.probe) \(package) 失败：\(error.localizedDescription)")
++                }
++            }
++        }
++        return false
++    }
++
++    private func release(_ socket: TailingSocket) {
++        socket.close()
++        condition.lock(); resources.removeAll { $0 === socket }; condition.unlock()
++    }
++
++    private func tracked(_ socket: TailingSocket) throws -> TailingSocket {
++        condition.lock(); defer { condition.unlock() }
++        guard !closed else { socket.close(); throw TailingError.closed }
++        resources.append(socket)
++        return socket
++    }
++
++    // MARK: - 控制面 10922
++
++    private func controlLoop(_ socket: TailingSocket) throws {
++        var readingHeader = true
++        while true {
++            let request = try TailingProtocol.readControl { count in
++                defer { readingHeader = false }
++                return try socket.readExactly(count, timeout: 20, waitForFirstByte: readingHeader)
++            }
++            readingHeader = true
++            try control(socket, request)
++        }
++    }
++
++    private func control(_ socket: TailingSocket, _ request: TailingProtocol.Control) throws {
++        let command = request.command
++
++        // 仪表侧 ACK 是奇数；错误码族 0x8xxxxxxx 一律不回。回错等于协议错。
++        if command & 1 == 1 || command & 0x8000_0000 != 0 {
++            log(String(format: "\(dashboard) 忽略 ACK/错误码 0x%08x", command))
++            return
++        }
++
++        switch command {
++        case Command.connect:
++            try reply(socket, command)
++
++        case Command.clientInfo:
++            try clientInfo(socket, request)
++
++        case Command.authHuid:
++            // 仪表拿我们的公钥加密数据，手机只需要确认收到。
++            try reply(socket, command)
++
++        case Command.mirrorStart:
++            // 仪表宣告开始投屏，只记录不回。
++            let object = (try? TailingProtocol.object(request.payload)) ?? [:]
++            log("\(dashboard) 仪表宣告投屏 width=\(object["width"].map { "\($0)" } ?? "-") controlType=\(object["controlType"].map { "\($0)" } ?? "-")")
++
++        case 0x40000:
++            // 仪表准备开 RV 通道，不回。
++            log("\(dashboard) 仪表打开 RV 通道")
++
++        case Command.queryTime:
++            try sendTime(socket, request)
++
++        case Command.checkSN:
++            try checkSerialNumber(socket, request)
++
++        case 0x20000:
++            try reply(socket, command)
++            startDisplayConfiguration(on: socket)
++
++        case 0x30000, 0x33000, 0x34000, 0x80000:
++            try reply(socket, command)
++
++        default:
++            log(String(format: "\(dashboard) 控制通道未命名命令 0x%08x（%d 字节），回 ACK",
++                       command, request.payload.count))
++            // 仪表对没收到 ACK 的命令会重发并最终判定会话失效；未知命令一律回 ACK，避免它自己把链路断掉。
++            try reply(socket, command)
++        }
++    }
++
++    private func clientInfo(_ socket: TailingSocket, _ request: TailingProtocol.Control) throws {
++        let text = String(data: request.payload, encoding: .utf8) ?? ""
++        log("\(dashboard) 仪表能力 JSON：\(text.prefix(240))")
++        let object = (try? TailingProtocol.object(request.payload)) ?? [:]
++        condition.lock()
++        let identity = self.identity
++        let target = targetIP
++        condition.unlock()
++        guard let identity else { throw TailingError.closed }
++        // 仪表本轮的 HUID 与本地占位 UUID 都要给出：一个给仪表校验会话，一个给它比对身份。
++        let peerHuid = (object["HUID"] ?? object["huid"]).map { "\($0)" } ?? ""
++        // 仪表自报过 HUID 就用它（Android 端那个常量本来就是实车抓包值）；
++        // 没报才退回占位符，避免刚烧好固件/换车时卡在 AUTH_FAIL。
++        let signedHuid = peerHuid.isEmpty ? Identity.huid : peerHuid
++        let caps: [String: Any] = [
++            "pxcVersion": "1.0.2",
++            "phoneUUID": identity.phoneID,
++            "phoneBrand": "Apple",
++            "phoneModel": phone.model,
++            "phoneOsVersion": phone.systemVersion,
++            "phoneOs": "iOS",
++            "package": Identity.package,
++            "versionCode": phone.versionCode,
++            "token": 0,
++            "pubkey": try identity.publicKey().base64EncodedString(),
++            "encryptedHUID": try identity.sign(signedHuid).base64EncodedString(),
++            "bluetoothName": "",
++            "supportH264IFrame": true,
++            "supportFunction": 128,
++            "appVersionFingerPrint": Identity.fingerprint,
++            "haveSysScreenInSetting": true
++        ]
++        try reply(socket, request.command, payload: try TailingProtocol.json(caps))
++        condition.lock()
++        let resumed = controlDown
++        controlDown = false
++        control = socket
++        heartbeatStrikes = 0
++        controlRescueAttempts = 0
++        condition.unlock()
++        if resumed { log("\(dashboard) 控制通道已恢复（仪表新连接），继续下发画面参数") }
++        log("\(dashboard) 已回手机能力（package=\(Identity.package)，签名 HUID=\(signedHuid.prefix(12))\(peerHuid.isEmpty ? "（占位符兜底）" : "（仪表自报）")，对端=\(target)）")
++        startHeartbeat(on: socket)
++    }
++
++    private func checkSerialNumber(_ socket: TailingSocket, _ request: TailingProtocol.Control) throws {
++        let text = String(data: request.payload, encoding: .utf8) ?? ""
++        let object = (try? TailingProtocol.object(request.payload)) ?? [:]
++        let sn = object["sn"].map { "\($0)" } ?? ""
++        let clientSet = (object["client_set"].map { "\($0)" } ?? "").replacingOccurrences(of: "?", with: "")
++        log("\(dashboard) SN 校验：\(text)")
++        try reply(socket, request.command, payload: Data())
++        let result: [String: Any] = ["isOk": true, "errCode": 0, "errMsg": "", "id": sn, "client_set": clientSet]
++        try socket.write(TailingProtocol.control(0x201C0, payload: try TailingProtocol.json(result)))
++        // 不补这一条，仪表会一直停在车机页不跳走。
++        try socket.write(TailingProtocol.control(0x20480, payload: try TailingProtocol.json(["page": 1])))
++        log("\(dashboard) → SN 校验通过并跳到投屏页")
++    }
++
++    private func sendTime(_ socket: TailingSocket, _ request: TailingProtocol.Control) throws {
++        let now = Date()
++        let milliseconds = Int64(now.timeIntervalSince1970 * 1000)
++        let formatter = DateFormatter()
++        formatter.locale = Locale(identifier: "en_US_POSIX")
++        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
++        formatter.dateFormat = "dd.MM.yyyy HH:mm:ss:SSS"
++        let payload: [String: Any] = [
++            "time": milliseconds + 28_800_000,
++            "currentTime": milliseconds,
++            "currentTimeZone": "Asia/Shanghai",
++            "dateTime": formatter.string(from: now)
++        ]
++        try reply(socket, request.command, payload: try TailingProtocol.json(payload))
++    }
++
++    private func reply(_ socket: TailingSocket, _ command: UInt32, payload: Data = Data()) throws {
++        try socket.write(TailingProtocol.control(command &+ 1, payload: payload))
++    }
++
++    // MARK: - 定时下发
++
++    /// 0x20020 画面的参数必须和真实协商尺寸一致，否则仪表会按 1280×720 判会话参数失效。
++    private func displayConfigurationPayload() -> Data? {
++        condition.lock()
++        let size = negotiated
++        condition.unlock()
++        return try? TailingProtocol.json([
++            "displayRotation": Identity.displayRotation,
++            "width": size.width,
++            "height": size.height,
++            "enableAccessibility": false,
++            "enableAOAHid": false,
++            "mode": 1
++        ])
++    }
++
++    private func startDisplayConfiguration(on socket: TailingSocket) {
++        let timer = DispatchSource.makeTimerSource(queue: scheduler)
++        timer.schedule(deadline: .now(), repeating: 6)
++        timer.setEventHandler { [weak self] in
++            guard let self else { return }
++            self.condition.lock()
++            let active = !self.closed && self.control === socket
++            self.condition.unlock()
++            guard active, let payload = self.displayConfigurationPayload() else { return }
++            do {
++                try socket.write(TailingProtocol.control(0x20020, payload: payload))
++            } catch TailingError.closed {
++                self.fail(TailingError.closed)
++            } catch {
++                // 单次下发超时（仪表一时没读 socket）不该掀掉整条会话，下一拍再发。
++                self.log("\(self.dashboard) 画面参数下发失败：\(error.localizedDescription)（忽略，下一次重发）")
++            }
++        }
++        condition.lock()
++        if closed { condition.unlock(); timer.cancel(); timer.resume(); return }
++        timers.append(timer)
++        condition.unlock()
++        timer.resume()
++        condition.lock()
++        let announced = negotiated
++        condition.unlock()
++        log("\(dashboard) 每 6 秒下发一次画面参数 \(announced.width)×\(announced.height)")
++    }
++
++    private func startHeartbeat(on socket: TailingSocket) {
++        let timer = DispatchSource.makeTimerSource(queue: scheduler)
++        timer.schedule(deadline: .now() + 4, repeating: 4)
++        timer.setEventHandler { [weak self] in
++            guard let self else { return }
++            self.condition.lock()
++            let active = !self.closed && self.control === socket && !self.controlDown
++            self.condition.unlock()
++            guard active else { return }
++            do {
++                try socket.write(TailingProtocol.control(Command.heartbeat))
++                self.condition.lock(); self.heartbeatStrikes = 0; self.condition.unlock()
++            } catch {
++                self.condition.lock()
++                self.heartbeatStrikes += 1
++                let strikes = self.heartbeatStrikes
++                self.condition.unlock()
++                self.log("\(self.dashboard) 心跳发送失败（第 \(strikes) 次）：\(error.localizedDescription)")
++                if strikes >= 3 {
++                    if self.hasVideo() {
++                        self.markControlDown(reason: error.localizedDescription)
++                    } else {
++                        self.fail(error)
++                    }
++                }
++            }
++        }
++        condition.lock()
++        if closed { condition.unlock(); timer.cancel(); timer.resume(); return }
++        timers.append(timer)
++        condition.unlock()
++        timer.resume()
++        log("\(dashboard) 心跳已启动（4 秒一次 0x70000000）")
++    }
++
++    /// 图像通道 5 秒没有成功送帧才重建会话：这是唯一真正会黑屏的情况。
++    private func startVideoWatchdog() {
++        let timer = DispatchSource.makeTimerSource(queue: scheduler)
++        timer.schedule(deadline: .now() + 1, repeating: 1)
++        timer.setEventHandler { [weak self] in
++            guard let self else { return }
++            self.condition.lock()
++            let alive = !self.closed && self.video != nil && self.mediaStarted
++            let since = ProcessInfo.processInfo.systemUptime - self.lastFrameAt
++            self.condition.unlock()
++            guard alive, since > 5 else { return }
++            self.log("\(self.dashboard) 图像通道 \(Int(since)) 秒无帧，重建会话")
++            self.fail(TailingError.timeout("图像通道断流 \(Int(since)) 秒"))
++        }
++        condition.lock()
++        if closed { condition.unlock(); timer.cancel(); timer.resume(); return }
++        timers.append(timer)
++        condition.unlock()
++        timer.resume()
++    }
++
++    private func hasVideo() -> Bool {
++        condition.lock(); defer { condition.unlock() }
++        return video != nil && !closed
++    }
++
++    /// 控制通道掉线但图像还在出：保持会话，等仪表回连 10922 后自动恢复。
++    private func markControlDown(reason: String) {
++        condition.lock()
++        let already = controlDown
++        controlDown = true
++        control = nil
++        heartbeatStrikes = 0
++        condition.unlock()
++        guard !already else { return }
++        log("\(dashboard) 控制通道掉线（\(reason)）：图像仍在出帧，保持会话不重建，等仪表回连 10922")
++        startControlRescue()
++    }
++
++    /// 控制掉线后只补敲一次：实车日志证明投屏期间仪表的 10930 是关着的（回 ECONNREFUSED 61），
++    /// 反复敲只会刷出一串预期内的失败，没有任何收益。仪表真重开窗口时会自己回连 10922。
++    private func startControlRescue() {
++        scheduler.asyncAfter(deadline: .now() + 5) { [weak self] in
++            guard let self else { return }
++            self.condition.lock()
++            let needed = self.controlDown && !self.closed
++            let attempted = self.controlRescueAttempts > 0
++            self.controlRescueAttempts += 1
++            let target = self.targetIP
++            self.condition.unlock()
++            guard needed, !attempted else { return }
++            if self.knockOnce(target: target, quiet: true) {
++                self.startControlRescue()
++            } else {
++                self.log("\(self.dashboard) 仪表 10930 未开（投屏中属正常），不再补敲，出图继续")
++            }
++        }
++    }
++
++    // MARK: - 媒体面 10921
++
++    private func mediaLoop(_ socket: TailingSocket) throws {
++        var readingHeader = true
++        while true {
++            let request = try TailingProtocol.readAuxiliary { count in
++                defer { readingHeader = false }
++                return try socket.readExactly(count, timeout: 20, waitForFirstByte: readingHeader)
++            }
++            readingHeader = true
++            try media(socket, request)
++        }
++    }
++
++    private func media(_ socket: TailingSocket, _ request: TailingProtocol.Auxiliary) throws {
++        switch request.command {
++        case Command.configCapture:
++            let body = request.payload
++            log("\(dashboard) 采集配置 \(body.count) 字节，原始=\(body.prefix(32).map { String(format: "%02x", $0) }.joined())")
++            guard body.count >= 12 else { throw TailingError.protocolFailure(CWL("仪表采集配置过长或过短：\(body.count) 字节")) }
++            let deviceWidth = Int(body.uint16LE(0))
++            let deviceHeight = Int(body.uint16LE(2))
++            let fpsHint = Int(body.uint32LE(4))
++            let wantedEncoder = body.count >= 12 ? Int(body.uint32LE(8)) : 2
++            let bitrate = body.count >= 24 ? Int(body.uint32LE(20)) : 0
++            guard (240...1920).contains(deviceWidth), (240...1080).contains(deviceHeight) else {
++                throw TailingError.protocolFailure(CWL("仪表尺寸超出安全范围：\(deviceWidth)×\(deviceHeight)"))
++            }
++            // 仪表报的尺寸与车型期望尺寸取小值，再按 pixelAlign 对齐：
++            // DS625X 用 16 对齐（1024×608 本身已对齐），SR250GT Pro 二代用 2 对齐以保住 1024×500。
++            let mask = pixelAlign - 1
++            let width = min(deviceWidth, desiredSize.width) & ~mask
++            let height = min(deviceHeight, desiredSize.height) & ~mask
++            var payload = Data()
++            payload.appendLE(Int32(wantedEncoder == 0 ? 2 : wantedEncoder))
++            payload.appendLE(UInt16(width))
++            payload.appendLE(UInt16(height))
++            try socket.write(TailingProtocol.auxiliary(Command.configCapture + 1, token: request.token, payload: payload))
++            condition.lock()
++            negotiated = PxcConnection.MediaSize(width: width, height: height,
++                                                 fps: (1...60).contains(fpsHint) ? fpsHint : 30)
++            configured = true
++            condition.broadcast()
++            condition.unlock()
++            log("\(dashboard) 仪表要求 \(deviceWidth)×\(deviceHeight) encoder=\(wantedEncoder) 码率=\(bitrate)，按本机期望 \(desiredSize.width)×\(desiredSize.height) 裁剪后回 0x0011 → \(width)×\(height)")
++
++        case Command.mediaHeartbeat:
++            try socket.write(TailingProtocol.auxiliary(request.command + 1, token: request.token, payload: Data()))
++
++        case Command.dataStart:
++            condition.lock()
++            guard configured else { condition.unlock(); throw TailingError.protocolFailure(CWL("仪表在采集配置之前请求开流")) }
++            mediaStarted = true
++            condition.broadcast()
++            condition.unlock()
++            try socket.write(TailingProtocol.auxiliary(request.command + 1, token: request.token, payload: Data()))
++            log("\(dashboard) 仪表要求开流，已回 0x0071，等待 10920 逐帧拉取")
++
++        case Command.dataNext:
++            // 10920 才是拉帧通道，这里收到按协议忽略。
++            log("\(dashboard) 媒体通道收到 0x0072（应在 10920），忽略")
++
++        default:
++            log(String(format: "\(dashboard) 媒体通道未命名命令 0x%04x（%d 字节）",
++                       request.command, request.payload.count))
++        }
++    }
++
++    // MARK: - 图像面 10920
++
++    private func videoLoop(_ socket: TailingSocket) throws {
++        var readingHeader = true
++        while true {
++            let request = try TailingProtocol.readAuxiliary { count in
++                defer { readingHeader = false }
++                return try socket.readExactly(count, timeout: 20, waitForFirstByte: readingHeader)
++            }
++            readingHeader = true
++            guard request.command == Command.dataNext else {
++                log(String(format: "\(dashboard) 图像通道未命名命令 0x%04x（%d 字节）",
++                           request.command, request.payload.count))
++                continue
++            }
++            condition.lock()
++            polls += 1
++            frameRequested = true
++            pollGeneration += 1
++            let generation = pollGeneration
++            let fallback = lastPayload
++            let count = polls
++            condition.broadcast()
++            condition.unlock()
++
++            if count == 1 || count % 300 == 0 {
++                log("\(dashboard) 仪表第 \(count) 次拉帧")
++            }
++            armEmptyPollWatchdog(generation: generation, socket: socket, fallback: fallback)
++        }
++    }
++
++    /// 一问一答：若 1.2 秒内编码链路还没送出新帧，就原样重发上一帧。
++    /// 空回会让仪表停拉 2 秒后整会话重连（实车验证过两次）。
++    private func armEmptyPollWatchdog(generation: Int, socket: TailingSocket, fallback: Data?) {
++        guard let fallback else { return }
++        scheduler.asyncAfter(deadline: .now() + 1.2) { [weak self] in
++            guard let self else { return }
++            self.condition.lock()
++            let unanswered = self.answeredThrough < generation && !self.closed
++            self.condition.unlock()
++            guard unanswered else { return }
++            do {
++                try socket.write(Self.framePayload(fallback))
++                self.condition.lock()
++                self.lastFrameAt = ProcessInfo.processInfo.systemUptime
++                self.answeredThrough = max(self.answeredThrough, generation)
++                self.condition.unlock()
++                self.log("\(self.dashboard) 拉帧空档，已重发上一帧 \(fallback.count) 字节保活")
++            } catch {
++                self.fail(error)
++            }
++        }
++    }
++
++    // MARK: - 逐帧发送
++
++    func waitForH264Request() throws {
++        condition.lock()
++        defer { condition.unlock() }
++        let deadline = Date().addingTimeInterval(10)
++        while !closed && failure == nil && !frameRequested {
++            if !condition.wait(until: deadline) { throw TailingError.timeout("等待仪表逐帧拉取画面") }
++        }
++        try checkLocked()
++        frameRequested = false
++    }
++
++    func sendH264(_ accessUnit: Data, keyframe: Bool) throws {
++        guard accessUnit.count > 4, accessUnit.count <= 8 * 1_024 * 1_024,
++              accessUnit.prefix(4) == Data([0, 0, 0, 1]) else {
++            throw TailingError.protocolFailure(CWL("H.264 Annex B 帧无效或过长"))
++        }
++        condition.lock()
++        guard let socket = video, !closed else { condition.unlock(); throw TailingError.closed }
++        let generation = pollGeneration
++        condition.unlock()
++        try socket.write(Self.framePayload(accessUnit))
++        condition.lock()
++        lastPayload = accessUnit
++        answeredThrough = max(answeredThrough, generation)
++        framesSent += 1
++        lastFrameAt = ProcessInfo.processInfo.systemUptime
++        let count = framesSent
++        condition.unlock()
++        if count <= 5 || count % 300 == 0 {
++            log("\(dashboard) 第 \(count) 帧 \(accessUnit.count) 字节 已送")
++        }
++    }
++
++    private static func framePayload(_ accessUnit: Data) -> Data {
++        var packet = Data()
++        packet.appendLE(UInt32(accessUnit.count))
++        packet.append(accessUnit)
++        return packet
++    }
++
++    // MARK: - 生命周期
++
++    func checkHealth() throws {
++        condition.lock(); defer { condition.unlock() }
++        try checkLocked()
++    }
++
++    private func checkLocked() throws {
++        if let failure { throw failure }
++        if closed { throw TailingError.closed }
++    }
++
++    private func fail(_ error: Error) {
++        condition.lock()
++        let shouldFail = !closed && failure == nil
++        if shouldFail { failure = error }
++        condition.broadcast()
++        condition.unlock()
++        if shouldFail { close() }
++    }
++
++    func close() {
++        condition.lock()
++        guard !closed else { condition.unlock(); return }
++        closed = true
++        let sockets = resources
++        resources.removeAll()
++        let activeTimers = timers
++        timers.removeAll()
++        video = nil
++        control = nil
++        lastPayload = nil
++        condition.broadcast()
++        condition.unlock()
++        activeTimers.forEach { $0.setEventHandler {}; $0.cancel() }
++        sockets.forEach { $0.close() }
++    }
++}
+diff --git a/TDSCarKit.xcodeproj/project.pbxproj b/TDSCarKit.xcodeproj/project.pbxproj
+index e0aa284..e5ca41d 100644
+--- a/TDSCarKit.xcodeproj/project.pbxproj
++++ b/TDSCarKit.xcodeproj/project.pbxproj
+@@ -118,6 +118,10 @@ D744F7E2D389F2EDD11BB55F = { isa = PBXBuildFile; fileRef = 446985517F2000438E836
+ D92B5F9C85296A150E0844E1 = { isa = PBXBuildFile; fileRef = 43E373FACA7D137BB0E474DF; };
+ 060F57C531851BF81A6A2D68 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/PxcConnection.swift"; sourceTree = "<group>"; };
+ 1A105685347FC75EEF80FFAE = { isa = PBXBuildFile; fileRef = 060F57C531851BF81A6A2D68; };
++A1B2C3D4E5F60718293A4B5C = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/VogeConnection.swift"; sourceTree = "<group>"; };
++A1B2C3D4E5F60718293A4B5D = { isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5C; };
++A1B2C3D4E5F60718293A4B5E = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/InstrumentVideoSession.swift"; sourceTree = "<group>"; };
++A1B2C3D4E5F60718293A4B5F = { isa = PBXBuildFile; fileRef = A1B2C3D4E5F60718293A4B5E; };
+ 354FC70B8CB0A837B12B807B = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/ReceiverConfiguration.swift"; sourceTree = "<group>"; };
+ 43112985E0A8F7FAAB956A9E = { isa = PBXBuildFile; fileRef = 354FC70B8CB0A837B12B807B; };
+ 4B70235FFE972F257D61E968 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "App/ReceiverViewController.swift"; sourceTree = "<group>"; };
+@@ -334,8 +338,8 @@ DBD8F5BFBF4F8E9725C385C2 = { isa = PBXFileReference; lastKnownFileType = text.js
+ 2C205A7868D17655A7F700CA = { isa = PBXBuildFile; fileRef = DBD8F5BFBF4F8E9725C385C2; };
+ 38A007151ABE87CC01A5B6E9 = { isa = PBXFileReference; explicitFileType = wrapper.application; path = TDSCarKit.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ FBDC4F23F93125BBEEAE800C = { isa = PBXGroup; name = Products; children = (38A007151ABE87CC01A5B6E9,); sourceTree = "<group>"; };
+-64292B1C2B2E13EAD8788FC8 = { isa = PBXGroup; children = (5AE3FD3B152F054D10D2D79D,75A37F601A1BC4418DBF5673,38D49F0CC1029D4F9F7F4714,88EE41E90E802F76407F8E4E,F17EB8379178EF804B1C9770,7363CE38FC2E2B8EC79091DD,EF380427ACDEC6B0D0675D84,0FC063C47C1B6FBDC0FB3C93,35AC37C3A96D5BCA42D4ABC8,4C1AE09B96606444A46AA132,1B7CC79EFBED7594F84DBD37,471318BE4FB1E576905FCEE3,EEA5EA14F4F25876D95A1285,C73ED9EB7064ACDBB2EF3041,10F20CB5269F7E50BBF0AE40,575E3399A1442CCAC5A79931,8C60B0AAF013CD73B180689D,3C241FB52D18614C66A83C76,309C233AE8697475B9123BC8,BF3A69A086EFDEE36CFCEF7B,A14BC9A1582FB7301EBA4EEC,020864086579988BC901BB0A,53BD38A08293BBCCBC182639,16E2A38BC8A7D4D0FB884AB6,18BA2B2B0F1312E3F3B8DBA2,7F9605296A9E8F64599C6D61,28AE99664256BB5FA05152BF,43A08A842E89C864862B3AB0,F302364D1E77D9D54EC0F40E,57D600127F8DC0C4A189ACFA,006CE173AA11C4647C3777A8,BF9238B57F26421F0EB43E52,AD9E2489FC88299405766913,59DB484630DAD05A9DD9EA6F,710754EDDB93961D8CFD06B0,5EACFBA67C89F5CE7A02AA47,8982CA0173BC2F588EB49872,1AFB73A7060D2C461C2D576E,76F0F63800CD36DF81031A9C,C089B0803DC520FEE0CF4268,7C81FB8DD341A898AB74E919,A747175283970EB7B76D6D22,EB0FA6D30B72FDE676A40881,F2BB160E136AC572CF8DB69A,C5D2105AF31552EE5133BC3D,07F56AF5C64640432F486F25,3BD1454AEC0C62BC619F529A,364FE2A30DCCDEAF6DAE1687,20D1B2651E00E520C5660692,6AF3F2E542AC14DF20A41F8A,C53F2C997F39A9F76F0FDF26,48E1C9F471B51889D986E066,E9D368B6A679BA4668F1A3B6,D6983BA5CA7041AE8981B978,DEC19CAD520E08B9025FBBEF,446985517F2000438E8369C2,8A6CDF4C2209C45D2B9ABED0,43E373FACA7D137BB0E474DF,060F57C531851BF81A6A2D68,354FC70B8CB0A837B12B807B,4B70235FFE972F257D61E968,6E16358245C1D6E4C9ECD5FA,B374C20AACA7AAE5D44C7088,ABBA65B5037C443EA066A8BF,9A0F10BEFD88498D2C5AA47D,448273F1404163A99FD345D3,DDB5FDB8F612C6BD718868E2,7BAEDF1212F9D1065D1112FF,B5981FAF46062A6323066CC1,D81C00A6973F944302FCC28C,F1F1006A6933CF59351244FE,B04FAD42C897506E681468AD,C7B31E891FEC1C2725ED015B,15C6BB68729B79CB1589593B,E1742C549D25653794782E49,D69FD1F200ECE2D7FA951B51,0DB07374C0552052BA7F7854,8D464BD62D730B97B6762067,5224C86BD8E16022D2A3D1FE,24D25E3C50CC9A0575E5FF1D,1E01738CFB87BC0126A2372B,83325D1BB00AFF80B480E04F,524FD5835DE1E773246C7CEA,F1DFF5C89446FB55ABE66E51,A128EE7B1D5AC4CEE859F163,C9F89B7E1AD4F9FE63CB7E8F,09F048A709DA9CFA3D1320E5,B9C8B2C6E289B5F2B798A6A7,F230DB663E0D3F31C76C36A6,ED168F9C2FC66F4BD2ED9CB5,DD59F7CEAA11A9F216DD527A,A4689365BB4AD4293C361613,D3F8C56D7B6DEA9C9CA53610,29C0B88DFD31A3CB69BAF601,1C1816364EE73AD87BF627E7,ACC1561DF69FBE51F3219461,35A0CC3E8F23C3EB816A0AB0,2DEC945B188F585D6BE0F4D2,5B44E63C988BDC4F5B5026B9,8D5DFF775EA46C6E23AA28B5,0F5C1FCAA17FA67FE2BE494F,FD01B522CF927B62CC738785,18C6E806A6C11F650900F11C,19642C7F07AF7B07E88B9323,42F88476143CBFB20B9DD4DF,5D07B3D0A4D991604F15F108,623E748ACDB32B46F1EF2D64,BD74B9ADA42AB5190BABF2E0,064D1D18BF37A576BECF3C4B,E7E0634DF08F36C3C9857CF9,1939436FECE25437CD60CE70,00A0C20040DCA5532095169E,CAD66983B64BEC8DADD8923B,7CF469AB54702446B6BF13AC,80F0CD187C5DB6C728E0F7AE,1F6016C51C4785796B4E10AE,CE88A7095BF805A25364474C,C45AC415A1D962848010FAC1,98FF31CE96596741B0A7A233,5C19D1AF920BB7BB9DDAB5C5,22621929CC1224A7E38CB420,3C7DF7D7BDBE0E190CA358F3,4C15547F7887F6D8488371E6,4B40B47C25CC3D6FEBC90E8D,628D8A061D4436A93C79A6B2,6FDD82CF05C6EB37A51B866C,C8B768A00E2B6A84702F2D49,EAF705621FFD3715639DD39D,A463F1790232D91FE430CB66,94C09502D8BCE582091447F6,0C62FC291D945B322D112CB8,AF752662F5CAF2EA82D4BA88,75E81123FE07B05287A2894B,B1A0375891B9144FB9714900,223EEAD835A8EB0DEE6C9168,EF58C9479E75E06BDA321A90,664C31BA46CF1D5E3B64D435,51E6C9F1887BA490821729AC,0D9E496F6FDD084D2475F032,6142600AECCA0915480B6338,9C22523C685FF3D5D1E5DEBD,A757D2EA9A7DF7472DF8C55E,77EA498A0CBD1F760370C8D4,A47EA3482803B5D87BFD2E97,001061EDE9D1B1FF88C6E546,E6F318F2887324E3221684BE,A2AC7DC45475145DBFE5D529,D29CE20CF3401A92EB17FE18,826A5AE3BFE61047AD29D186,BC37FA0EF48A970C0777A23F,39D3BE9150540F5D61B41B57,3685E330EC5277A9DD5661C6,5A1F811B0DC9A96F978455CA,46E4BADCEF8F26094DC69573,B7D11415117DB22F1FD0E7C7,13A9B1D07347DFB43BF7AF76,E50F0AABE5161B90A1D45AD0,417360ACCEA4223C331717C8,20713B3F12BAE41349E87E21,D273BA948CEFC704CA4DB862,D66C7A0A13E285F4C84C1702,7F62C7EEED3589BE160259CF,ACB31989DEFDA7AD460566C2,99138BA80FE1CAD8AF247B19,DBD8F5BFBF4F8E9725C385C2,FBDC4F23F93125BBEEAE800C,); sourceTree = "<group>"; };
+-BCE16DD0260827ECF338C787 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (958FF5BA17BA9021F5076BFC,265C2C116740E45DFC9D9495,EC5EA7011BEF58B18D6A1BA1,82A602F72884956279B3793B,75A29E53D8539252B3301E6E,5622E6B0FD20B264F6535DB5,55285D4FEF6F81A4317B6BCF,9AA8500AA5EED0F288E24FE1,2AE030B914AB3EEFD7FB90F9,BF8116F0ECCF3A7B5A7C0913,8ED8630B5F751E9E253B8A33,4BAFB765520A7471B8BEB550,4BAE9BD8B0499B80AB53221C,E930864F8105F55C8A988836,65631E3A1D532315BF74BA9C,D1C0F3DD0BE894216FC7E7D7,2E2D3509DE30136BB95409EE,65EE858BFD0D425464E00224,7A12C5073BE43DBF1CE86212,F18EC0E491B6E27F5FB2FFCA,4EC2B9A0957C0C7BA4C4D577,6BB9C3DC6569F7413ED60B27,E01EB6CB915B5F55F78F8DB6,D3B8F6FD49FB4AC811675FEB,DAC57CAB226C43889CCD6542,C28F3BF3E86C225EF1674892,522867B08B71605E8B22365C,FD04C6B75D83204140C4DEEA,F246E88AD9A41DA75C9F5603,6E7EE7FB98644E17B9B835D1,C1EFD02EC52400D0F9D0F2B9,3DBFE793B5100C2405F6923E,3A2DD857D1CCC8A23FE24251,0EC86F455714F97754ED72C4,A3BC836AF3CEF11BA90F2319,C7A174E819B459F0D654F47A,B0F7F29CABA964486116F990,A33DCF06B0314050AC3C460A,E49AB1A0ED048567272F13FA,C2ADF284FA9D0952838462A3,BBACEEDD3FAC2D125FB455A3,BDE18E8B8C1BF326BB185671,D94B32D7DE2A5019DAD562DB,F610801BF987C04B2012B8C9,F23DE4DB12695CE16D459521,131430C6B0DCC43DDBA29FCD,B21423E8894281A9047B53A4,CA610B987E15A19399379396,BE27C1336410F70E90F0F8CE,64576F6B578385AC20CCF3BF,394A6E7658BC366D0F1CA38A,38811CA28378E6A4820813DC,787B68294EBA398040FCE3F1,73708DB94B38AB7D108A63DC,CD4250E1A7179BD83AB266F0,D744F7E2D389F2EDD11BB55F,55A7E0B7940EAEF2E0237322,D92B5F9C85296A150E0844E1,1A105685347FC75EEF80FFAE,43112985E0A8F7FAAB956A9E,E30B5264FB459950C8F64D8F,317280AA587980E347998259,A77236DFEF0F54D93D1A8A28,F69FAE2620A2AB69BF58D59D,620DCDDB3466AE26B48AB796,873B4C557F0381B65A32D82E,2F46714EC3434CDA72C65CEF,F981D54C81AFEB10623F8DF2,878C53DFB771A8B34DE36F21,9DC61C66646BBB14BE84E746,2A62092D5FAB7508B5E75585,20981E104E400F63191A9A75,5FDCD9371D3BE4233F4BCBEA,88C07C68A7CFD386DB471AF9,BF8C88925F55D6937482C442,7E96AD8A0902263D7707A076,B20A67F92DC2085EAF74C6EC,AC2CFFA14E8CBCC8860E186D,CFFF499B0043ACDE1259D620,354330CE6A98B2498BB64931,7D5C38AAD75E95261497533A,93BC0FF284CF430B7271C283,A159C5AA85A023F1605FAF1E,9140DE44B47D11023645E54B,A2191A91912A864C38C9C072,3E993C6802C1E33EC03EFBC5,730B870D238ACB7DE86259A1,DC252697E3998D64E371B3A9,A6127BC903C45E3E7E63D719,CCD50B59430F3ED40C0C53B1,48D03194E4C0021D8C102B6C,8425FAC398B1222CB88A9042,A9DDBA2899C281474474D15B,DE9CAF6EAE8A9EEE38B602D4,5731981ECDAF108184A64D8B,789B8206C755811BD1748770,B82B6A511CB6BF69986E8CD7,8966B13A60366EE2C1E71807,4FC96E6A3FE1F6C1864D8385,7036F64842CC09961F46F758,479C9B20E12A51FB78B1E04E,8B08C56FB6991764C6574839,91D70C6A0CBCCD71F54D3D1E,E050E568671940D795497CB7,C7BDFD07D58F971294CBEDB9,3990EE49B5F26A136F51FF7D,CA489F012425FC11B66E8129,E2F31B51350741E76CBC4DA2,384F3C020C86C71C0269A52B,F7EA28E10FA5E3F8AE73DF73,C70EBB13A3C39F5BBDE1DE67,FE01084CEB497994015749A8,310CFE6B88A722787ACE1B04,C5CE66648AB6FEA53FE840E5,EDC6BD7E515D6B2527A50752,3E458D48F80DE06C2AB85CEC,66A95F3B5FC23F92E51835C8,AF83C12E670EB2652F3304DB,970E396ECBF0930F4759910B,AE59D2900DA2CF5DD6213423,1DFBB42814BEF5C2E09CA0E0,C0AF378DC6FD2A0BFCD12158,391CDD8430BE8B39EC436A3D,1FA15643DDFDBF502F4427D4,7122E8DC9AADD5D6872C8F9D,DA7766BE1286DCDB1EF22675,7336D7B16D57F0FF98604238,1487E133716D8F9F747CC825,1ABCA4796D5819B1F07F73A7,928C639A0266F05A55F99737,DB9C648BCA90C578F3191478,4AD9E5E0E2567117436435D1,64FA68787E3FF96C50ADFECA,D2727AB0337EE94879B53188,1295C99B088FC4C77ECE56E0,151D8C6D40F3D169A422259D,347D0B4563E800C4844F2942,D30F0EE9C566C24C098AB772,126D439CD3046DC754086477,C11216AB77BE4AAC26F428B4,2AD4CB8F61CAF801CA8F8E0A,A18B9DFB86043150E2D85A29,4CE616E30E7A07ADE97D630E,6C481DFFDB041100E5D7964C,EC702A5026C375B5C001D904,08372A6889FA534DBA21968A,479AAD320AD81938B54B772C,8799F5BE9E3195879D0DFBF6,25C6A5EDB9C7A8CB59B0E58B,7E55F26578D4D1E0C0C2E163,C11EAA42F81C18B8A871166C,); runOnlyForDeploymentPostprocessing = 0; };
++64292B1C2B2E13EAD8788FC8 = { isa = PBXGroup; children = (5AE3FD3B152F054D10D2D79D,75A37F601A1BC4418DBF5673,38D49F0CC1029D4F9F7F4714,88EE41E90E802F76407F8E4E,F17EB8379178EF804B1C9770,7363CE38FC2E2B8EC79091DD,EF380427ACDEC6B0D0675D84,0FC063C47C1B6FBDC0FB3C93,35AC37C3A96D5BCA42D4ABC8,4C1AE09B96606444A46AA132,1B7CC79EFBED7594F84DBD37,471318BE4FB1E576905FCEE3,EEA5EA14F4F25876D95A1285,C73ED9EB7064ACDBB2EF3041,10F20CB5269F7E50BBF0AE40,575E3399A1442CCAC5A79931,8C60B0AAF013CD73B180689D,3C241FB52D18614C66A83C76,309C233AE8697475B9123BC8,BF3A69A086EFDEE36CFCEF7B,A14BC9A1582FB7301EBA4EEC,020864086579988BC901BB0A,53BD38A08293BBCCBC182639,16E2A38BC8A7D4D0FB884AB6,18BA2B2B0F1312E3F3B8DBA2,7F9605296A9E8F64599C6D61,28AE99664256BB5FA05152BF,43A08A842E89C864862B3AB0,F302364D1E77D9D54EC0F40E,57D600127F8DC0C4A189ACFA,006CE173AA11C4647C3777A8,BF9238B57F26421F0EB43E52,AD9E2489FC88299405766913,59DB484630DAD05A9DD9EA6F,710754EDDB93961D8CFD06B0,5EACFBA67C89F5CE7A02AA47,8982CA0173BC2F588EB49872,1AFB73A7060D2C461C2D576E,76F0F63800CD36DF81031A9C,C089B0803DC520FEE0CF4268,7C81FB8DD341A898AB74E919,A747175283970EB7B76D6D22,EB0FA6D30B72FDE676A40881,F2BB160E136AC572CF8DB69A,C5D2105AF31552EE5133BC3D,07F56AF5C64640432F486F25,3BD1454AEC0C62BC619F529A,364FE2A30DCCDEAF6DAE1687,20D1B2651E00E520C5660692,6AF3F2E542AC14DF20A41F8A,C53F2C997F39A9F76F0FDF26,48E1C9F471B51889D986E066,E9D368B6A679BA4668F1A3B6,D6983BA5CA7041AE8981B978,DEC19CAD520E08B9025FBBEF,446985517F2000438E8369C2,8A6CDF4C2209C45D2B9ABED0,43E373FACA7D137BB0E474DF,060F57C531851BF81A6A2D68,A1B2C3D4E5F60718293A4B5C,A1B2C3D4E5F60718293A4B5E,354FC70B8CB0A837B12B807B,4B70235FFE972F257D61E968,6E16358245C1D6E4C9ECD5FA,B374C20AACA7AAE5D44C7088,ABBA65B5037C443EA066A8BF,9A0F10BEFD88498D2C5AA47D,448273F1404163A99FD345D3,DDB5FDB8F612C6BD718868E2,7BAEDF1212F9D1065D1112FF,B5981FAF46062A6323066CC1,D81C00A6973F944302FCC28C,F1F1006A6933CF59351244FE,B04FAD42C897506E681468AD,C7B31E891FEC1C2725ED015B,15C6BB68729B79CB1589593B,E1742C549D25653794782E49,D69FD1F200ECE2D7FA951B51,0DB07374C0552052BA7F7854,8D464BD62D730B97B6762067,5224C86BD8E16022D2A3D1FE,24D25E3C50CC9A0575E5FF1D,1E01738CFB87BC0126A2372B,83325D1BB00AFF80B480E04F,524FD5835DE1E773246C7CEA,F1DFF5C89446FB55ABE66E51,A128EE7B1D5AC4CEE859F163,C9F89B7E1AD4F9FE63CB7E8F,09F048A709DA9CFA3D1320E5,B9C8B2C6E289B5F2B798A6A7,F230DB663E0D3F31C76C36A6,ED168F9C2FC66F4BD2ED9CB5,DD59F7CEAA11A9F216DD527A,A4689365BB4AD4293C361613,D3F8C56D7B6DEA9C9CA53610,29C0B88DFD31A3CB69BAF601,1C1816364EE73AD87BF627E7,ACC1561DF69FBE51F3219461,35A0CC3E8F23C3EB816A0AB0,2DEC945B188F585D6BE0F4D2,5B44E63C988BDC4F5B5026B9,8D5DFF775EA46C6E23AA28B5,0F5C1FCAA17FA67FE2BE494F,FD01B522CF927B62CC738785,18C6E806A6C11F650900F11C,19642C7F07AF7B07E88B9323,42F88476143CBFB20B9DD4DF,5D07B3D0A4D991604F15F108,623E748ACDB32B46F1EF2D64,BD74B9ADA42AB5190BABF2E0,064D1D18BF37A576BECF3C4B,E7E0634DF08F36C3C9857CF9,1939436FECE25437CD60CE70,00A0C20040DCA5532095169E,CAD66983B64BEC8DADD8923B,7CF469AB54702446B6BF13AC,80F0CD187C5DB6C728E0F7AE,1F6016C51C4785796B4E10AE,CE88A7095BF805A25364474C,C45AC415A1D962848010FAC1,98FF31CE96596741B0A7A233,5C19D1AF920BB7BB9DDAB5C5,22621929CC1224A7E38CB420,3C7DF7D7BDBE0E190CA358F3,4C15547F7887F6D8488371E6,4B40B47C25CC3D6FEBC90E8D,628D8A061D4436A93C79A6B2,6FDD82CF05C6EB37A51B866C,C8B768A00E2B6A84702F2D49,EAF705621FFD3715639DD39D,A463F1790232D91FE430CB66,94C09502D8BCE582091447F6,0C62FC291D945B322D112CB8,AF752662F5CAF2EA82D4BA88,75E81123FE07B05287A2894B,B1A0375891B9144FB9714900,223EEAD835A8EB0DEE6C9168,EF58C9479E75E06BDA321A90,664C31BA46CF1D5E3B64D435,51E6C9F1887BA490821729AC,0D9E496F6FDD084D2475F032,6142600AECCA0915480B6338,9C22523C685FF3D5D1E5DEBD,A757D2EA9A7DF7472DF8C55E,77EA498A0CBD1F760370C8D4,A47EA3482803B5D87BFD2E97,001061EDE9D1B1FF88C6E546,E6F318F2887324E3221684BE,A2AC7DC45475145DBFE5D529,D29CE20CF3401A92EB17FE18,826A5AE3BFE61047AD29D186,BC37FA0EF48A970C0777A23F,39D3BE9150540F5D61B41B57,3685E330EC5277A9DD5661C6,5A1F811B0DC9A96F978455CA,46E4BADCEF8F26094DC69573,B7D11415117DB22F1FD0E7C7,13A9B1D07347DFB43BF7AF76,E50F0AABE5161B90A1D45AD0,417360ACCEA4223C331717C8,20713B3F12BAE41349E87E21,D273BA948CEFC704CA4DB862,D66C7A0A13E285F4C84C1702,7F62C7EEED3589BE160259CF,ACB31989DEFDA7AD460566C2,99138BA80FE1CAD8AF247B19,DBD8F5BFBF4F8E9725C385C2,FBDC4F23F93125BBEEAE800C,); sourceTree = "<group>"; };
++BCE16DD0260827ECF338C787 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (958FF5BA17BA9021F5076BFC,265C2C116740E45DFC9D9495,EC5EA7011BEF58B18D6A1BA1,82A602F72884956279B3793B,75A29E53D8539252B3301E6E,5622E6B0FD20B264F6535DB5,55285D4FEF6F81A4317B6BCF,9AA8500AA5EED0F288E24FE1,2AE030B914AB3EEFD7FB90F9,BF8116F0ECCF3A7B5A7C0913,8ED8630B5F751E9E253B8A33,4BAFB765520A7471B8BEB550,4BAE9BD8B0499B80AB53221C,E930864F8105F55C8A988836,65631E3A1D532315BF74BA9C,D1C0F3DD0BE894216FC7E7D7,2E2D3509DE30136BB95409EE,65EE858BFD0D425464E00224,7A12C5073BE43DBF1CE86212,F18EC0E491B6E27F5FB2FFCA,4EC2B9A0957C0C7BA4C4D577,6BB9C3DC6569F7413ED60B27,E01EB6CB915B5F55F78F8DB6,D3B8F6FD49FB4AC811675FEB,DAC57CAB226C43889CCD6542,C28F3BF3E86C225EF1674892,522867B08B71605E8B22365C,FD04C6B75D83204140C4DEEA,F246E88AD9A41DA75C9F5603,6E7EE7FB98644E17B9B835D1,C1EFD02EC52400D0F9D0F2B9,3DBFE793B5100C2405F6923E,3A2DD857D1CCC8A23FE24251,0EC86F455714F97754ED72C4,A3BC836AF3CEF11BA90F2319,C7A174E819B459F0D654F47A,B0F7F29CABA964486116F990,A33DCF06B0314050AC3C460A,E49AB1A0ED048567272F13FA,C2ADF284FA9D0952838462A3,BBACEEDD3FAC2D125FB455A3,BDE18E8B8C1BF326BB185671,D94B32D7DE2A5019DAD562DB,F610801BF987C04B2012B8C9,F23DE4DB12695CE16D459521,131430C6B0DCC43DDBA29FCD,B21423E8894281A9047B53A4,CA610B987E15A19399379396,BE27C1336410F70E90F0F8CE,64576F6B578385AC20CCF3BF,394A6E7658BC366D0F1CA38A,38811CA28378E6A4820813DC,787B68294EBA398040FCE3F1,73708DB94B38AB7D108A63DC,CD4250E1A7179BD83AB266F0,D744F7E2D389F2EDD11BB55F,55A7E0B7940EAEF2E0237322,D92B5F9C85296A150E0844E1,1A105685347FC75EEF80FFAE,A1B2C3D4E5F60718293A4B5D,A1B2C3D4E5F60718293A4B5F,43112985E0A8F7FAAB956A9E,E30B5264FB459950C8F64D8F,317280AA587980E347998259,A77236DFEF0F54D93D1A8A28,F69FAE2620A2AB69BF58D59D,620DCDDB3466AE26B48AB796,873B4C557F0381B65A32D82E,2F46714EC3434CDA72C65CEF,F981D54C81AFEB10623F8DF2,878C53DFB771A8B34DE36F21,9DC61C66646BBB14BE84E746,2A62092D5FAB7508B5E75585,20981E104E400F63191A9A75,5FDCD9371D3BE4233F4BCBEA,88C07C68A7CFD386DB471AF9,BF8C88925F55D6937482C442,7E96AD8A0902263D7707A076,B20A67F92DC2085EAF74C6EC,AC2CFFA14E8CBCC8860E186D,CFFF499B0043ACDE1259D620,354330CE6A98B2498BB64931,7D5C38AAD75E95261497533A,93BC0FF284CF430B7271C283,A159C5AA85A023F1605FAF1E,9140DE44B47D11023645E54B,A2191A91912A864C38C9C072,3E993C6802C1E33EC03EFBC5,730B870D238ACB7DE86259A1,DC252697E3998D64E371B3A9,A6127BC903C45E3E7E63D719,CCD50B59430F3ED40C0C53B1,48D03194E4C0021D8C102B6C,8425FAC398B1222CB88A9042,A9DDBA2899C281474474D15B,DE9CAF6EAE8A9EEE38B602D4,5731981ECDAF108184A64D8B,789B8206C755811BD1748770,B82B6A511CB6BF69986E8CD7,8966B13A60366EE2C1E71807,4FC96E6A3FE1F6C1864D8385,7036F64842CC09961F46F758,479C9B20E12A51FB78B1E04E,8B08C56FB6991764C6574839,91D70C6A0CBCCD71F54D3D1E,E050E568671940D795497CB7,C7BDFD07D58F971294CBEDB9,3990EE49B5F26A136F51FF7D,CA489F012425FC11B66E8129,E2F31B51350741E76CBC4DA2,384F3C020C86C71C0269A52B,F7EA28E10FA5E3F8AE73DF73,C70EBB13A3C39F5BBDE1DE67,FE01084CEB497994015749A8,310CFE6B88A722787ACE1B04,C5CE66648AB6FEA53FE840E5,EDC6BD7E515D6B2527A50752,3E458D48F80DE06C2AB85CEC,66A95F3B5FC23F92E51835C8,AF83C12E670EB2652F3304DB,970E396ECBF0930F4759910B,AE59D2900DA2CF5DD6213423,1DFBB42814BEF5C2E09CA0E0,C0AF378DC6FD2A0BFCD12158,391CDD8430BE8B39EC436A3D,1FA15643DDFDBF502F4427D4,7122E8DC9AADD5D6872C8F9D,DA7766BE1286DCDB1EF22675,7336D7B16D57F0FF98604238,1487E133716D8F9F747CC825,1ABCA4796D5819B1F07F73A7,928C639A0266F05A55F99737,DB9C648BCA90C578F3191478,4AD9E5E0E2567117436435D1,64FA68787E3FF96C50ADFECA,D2727AB0337EE94879B53188,1295C99B088FC4C77ECE56E0,151D8C6D40F3D169A422259D,347D0B4563E800C4844F2942,D30F0EE9C566C24C098AB772,126D439CD3046DC754086477,C11216AB77BE4AAC26F428B4,2AD4CB8F61CAF801CA8F8E0A,A18B9DFB86043150E2D85A29,4CE616E30E7A07ADE97D630E,6C481DFFDB041100E5D7964C,EC702A5026C375B5C001D904,08372A6889FA534DBA21968A,479AAD320AD81938B54B772C,8799F5BE9E3195879D0DFBF6,25C6A5EDB9C7A8CB59B0E58B,7E55F26578D4D1E0C0C2E163,C11EAA42F81C18B8A871166C,); runOnlyForDeploymentPostprocessing = 0; };
+ 0189424A5A60FED329FA868E = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (716E9590E60B3AFA6E62BF18,89029290C8728D04A4CEE9C2,A39309C4376B4D66A5739C05,BFDC2FDA4BF764B4BFA78C09,CF4760C211203FF788F9CDBE,D19948CBF71A0A0E915BCE96,938807265B14843B0403495C,888D6F672462898E1F5643A1,16FA076CDBEDC6E5B3293D6C,14C866B464ACD82FA31161E5,BB1F0347B427CFBDC9729FF5,C08D83D56B3946822B60E6E0,ACAEDEA16659277FB27C1A4A,2C205A7868D17655A7F700CA,); runOnlyForDeploymentPostprocessing = 0; };
+ 7561BFB015D8F536760CB671 = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+ 89E1FD6268CC0F221A2BE178 = { isa = XCBuildConfiguration; name = Debug; buildSettings = {CLANG_ENABLE_MODULES = "YES";}; };
