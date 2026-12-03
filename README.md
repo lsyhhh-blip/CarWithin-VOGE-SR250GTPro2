@@ -1,3 +1,15 @@
+# CarWithin（本仓库为无极 SR250GT Pro 二代 适配分支）
+
+> **这是基于上游 v1.0.9 的定制分支**：加入了「无极 26 款 SR250GT Pro 二代」车型入口、1024×500 画面，以及「控制通道掉线不再拆会话、画面不中断」的断连修复。
+>
+> - 车型说明 / 修复原理 / 安装步骤：[README-VOGE-SR250GTPro2.md](README-VOGE-SR250GTPro2.md)
+> - 未签名 IPA 下载：[Releases](https://github.com/lsyhhh-blip/CarWithin-VOGE-SR250GTPro2/releases)
+> - 补丁文件：`voge-109.patch`（可直接 `git apply` 到上游 v1.0.9）
+>
+> 上游原始说明见下方。
+
+---
+
 # CarWithin
 
 [English](README.en.md) · **简体中文**
