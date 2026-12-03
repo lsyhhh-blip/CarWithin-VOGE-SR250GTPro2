@@ -2,8 +2,10 @@ import Foundation
 
 /// Stable IDs are saved independently of menu order.
 enum MotorcycleProfile: String, CaseIterable {
-    case cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, zontes368E, zontes368G, zontes703RR, qjSRT550
+    case cfmoto700MT, cfmoto800MT, cfmoto675SRR, benelliTRK, vogeDS800X, vogeDS625X, zontes368E, zontes368G, zontes703RR, qjSRT550
     case kove625X, moriniXCape1200, kove450Rally, kove800X, shouqu, koveInstrument, ns150la, sundiroNS125LA, ns150gx25
+    /// 无极 26 款 SR250GT Pro 二代：VOGE 专属会话，画面 1024×500，其余参数沿用 DS625X 7 寸。
+    case vogeSR250GTPro2
     case zongshenRT150E, kove450RRManIsland2, shouqu5, shouqu62, shouqu5JPEG
 
     case kove650, qjSaisai600RS, cfmoto500SR, vogeSR150C, kove800XEasyConn, kove800XTravel24, kove450R, kove450RR, kove450RRHighPerf
@@ -38,11 +40,13 @@ enum MotorcycleProfile: String, CaseIterable {
             .cfmoto500SR: "春风 500SR", .vogeSR150C: "无极 SR150C",
             .kove800XHard: "凯越 800X 硬汉", .kove800XEasyConn: "凯越 800X（23 款旅行版）", .kove800XTravel24: "凯越 800X（24 款旅行版）",
             .kove450R: "凯越 450R（曼岛一代）", .kove450RR: "凯越 450RR（曼岛二代）",
-            .kove450RRHighPerf: "凯越 450RR 高性能版", .kove450RRManIsland2: "凯越 450RR 曼岛Ⅱ"]
+            .kove450RRHighPerf: "凯越 450RR 高性能版", .kove450RRManIsland2: "凯越 450RR 曼岛Ⅱ",
+            .vogeDS625X: "无极 DS625X 7 寸", .vogeSR250GTPro2: "无极 26款 SR250GT Pro 二代"]
         return CWL(names[self]!)
     }
     var menuTitle: String { self == .shouqu || self == .kove625X || self == .ns150gx25 ? title : title + CWL("（实验）") }
     var width: Int {
+        if self == .vogeDS625X || self == .vogeSR250GTPro2 { return 1024 }
         if self == .kove800XHard { return 592 }
         if self == .shouqu5JPEG { return 800 }
         if let shouquVideoSize { return shouquVideoSize.width }
@@ -50,6 +54,8 @@ enum MotorcycleProfile: String, CaseIterable {
         case .kove450Rally: return 1280; case .kove800X: return 600; case .ns150la: return 896; case .ns150gx25: return 1600; default: return 1280 }
     }
     var height: Int {
+        if self == .vogeDS625X { return 608 }
+        if self == .vogeSR250GTPro2 { return 500 }
         if self == .kove800XHard { return 800 }
         if self == .shouqu5JPEG { return 480 }
         if let shouquVideoSize { return shouquVideoSize.height }
@@ -76,6 +82,12 @@ enum MotorcycleProfile: String, CaseIterable {
     var usesEryaPorts: Bool { transport == .erya || transport == .kove450RRH264 }
     var byteCatBLE: Bool { self == .kove450Rally }
     var detail: String {
+        if self == .vogeDS625X {
+            return CWL("VOGE 专属会话 · H.264 · 1024×608 · 30 FPS · 4.0 Mbit/s · 实际尺寸以仪表 0x20020 为准")
+        }
+        if self == .vogeSR250GTPro2 {
+            return CWL("VOGE 专属会话 · H.264 · 1024×500 · 30 FPS · 4.0 Mbit/s · 实际尺寸以仪表 0x20020 为准")
+        }
         if self == .shouqu62 { return "H.264 · TCP 10920" }
         if self == .shouqu5JPEG { return "JPEG · TCP 10710" }
         if shouquVideoSize != nil { return CWL("H.264 · 跟随仪表尺寸") }
@@ -92,6 +104,9 @@ enum MotorcycleProfile: String, CaseIterable {
         }
     }
     var instructions: String {
+        if self == .vogeDS625X || self == .vogeSR250GTPro2 {
+            return CWL("协议与 DS625X 一致（VogeConnection），画面按本车型尺寸输出。三步：① iPhone 在系统设置里连上仪表广播的 Wi-Fi；② 仪表打开「手机互联」页面；③ 回来启动 CarPlay。IP 留空按本机网段 .1 推断。")
+        }
         if self == .kove800XHard { return CWL("加入仪表 Wi-Fi 后启动 CarPlay，再按仪表 ESC 键进入投屏页。使用 iPhone 操作，声音由 iPhone 或蓝牙设备输出。") }
         if self == .kove450RRManIsland2 {
             return CWL("请停车并退出凯越官方 App，加入仪表 Wi-Fi，在仪表打开互联页面后启动 CarPlay。默认 IP 为 192.168.13.1，视频端口为 11111，控制端口为 11113。请使用 iPhone 操作，声音由 iPhone 或蓝牙设备输出。如投屏异常中断，请重新启动 CarPlay。")
@@ -126,6 +141,11 @@ enum MotorcycleProfile: String, CaseIterable {
         return text
     }
     var pxcProfile: CfmotoProfile {
+        if self == .vogeDS625X || self == .vogeSR250GTPro2 {
+            return .init(width: width, height: height, fps: 30, bitrate: 4_194_304,
+                         label: title, voge: true,
+                         vogeAlign: self == .vogeSR250GTPro2 ? 2 : 16)
+        }
         if self == .zongshenRT150E {
             return .init(width: 480, height: 720, fps: 24, bitrate: 4_194_304,
                          label: title, discoversEasyConn: true, pxcVariant: .ns125la,

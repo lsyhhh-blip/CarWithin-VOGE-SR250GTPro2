@@ -22,6 +22,10 @@ struct CfmotoProfile: Equatable {
     var pxcVariant: PxcConnection.Variant = .standard
     /// 覆盖探测/身份回包里的 packageName（部分亿连车机只认特定包名）。
     var packageOverride: String? = nil
+    /// 无极（VOGE）仪表走独立的 VogeConnection 会话，不用 PXC 的探测/SN 流程。
+    var voge = false
+    /// 回给仪表尺寸的对齐粒度：DS625X 为 16，SR250GT Pro 二代这类面板传 2。
+    var vogeAlign = 2
 
     static let fiveInch = CfmotoProfile(width: 800, height: 386, fps: 25, bitrate: 2_500_000, label: "春风 5 寸")
     static let sixInch = CfmotoProfile(width: 1024, height: 515, fps: 30, bitrate: 4_500_000, label: "春风 6.2 寸")
@@ -30,6 +34,9 @@ struct CfmotoProfile: Equatable {
     var encodeHeight: Int { height % 2 == 0 ? height : height + 1 }
     var sourceFPS: Int { max(30, fps) }
     var title: String { "\(width)×\(height)" }
+    /// VOGE 会话使用的编码尺寸（偶数对齐，1024×500 保持原样）。
+    var vogeWidth: Int { width & ~1 }
+    var vogeHeight: Int { height % 2 == 0 ? height : height - 1 }
 
     /// 极核 AE2 逻辑：只保证偶数，不按 16 对齐。
     /// 800×386 → 800×386，1024×515 → 1024×516。
@@ -102,7 +109,7 @@ final class CfmotoOutput {
         /// 协商前用 profile 的默认值（5 寸 25 FPS / 2.5 Mbit/s），协商后用仪表报的 fps 换算。
         private var effectiveFps: Int
         private var effectiveBitrate: Int
-        private var connection: PxcConnection?
+        private var connection: (any InstrumentVideoSession)?
         private var decoder: TailingH264Decoder?
         private var encoder: H264Encoder?
         private var scaledBuffer: CVPixelBuffer?
@@ -137,7 +144,8 @@ final class CfmotoOutput {
             report("正在连接\(profile.label)仪表…")
             DispatchQueue.global(qos: .userInitiated).async { [self] in
                 var retryAttempt = 0
-                let retryDelays = [1.5, 3.0, 5.0]
+                // VOGE 仪表掉线后会立刻重新接受回连，缩短首轮重试间隔，少一截黑屏。
+                let retryDelays = profile.voge ? [0.3, 0.8, 1.5, 3.0] : [1.5, 3.0, 5.0]
                 var disconnectedSince: TimeInterval?
                 let identityProvider: () throws -> TailingIdentity =
                     profile.pxcVariant == .ns150la ? NS150LAIdentity.load : TailingIdentity.load
@@ -153,12 +161,20 @@ final class CfmotoOutput {
                         }
                         attemptAddress = current
                     }
-                    let conn = PxcConnection(localIP: attemptAddress, targetIP: targetAddress,
-                                             phone: phone, dashboard: profile.label,
-                                             identityProvider: identityProvider,
-                                             discoversEasyConn: profile.discoversEasyConn,
-                                             variant: profile.pxcVariant,
-                                             packageOverride: profile.packageOverride, log: onLog)
+                    let conn: any InstrumentVideoSession = profile.voge
+                        ? VogeConnection(localIP: attemptAddress, targetIP: targetAddress,
+                                         phone: phone, dashboard: profile.label,
+                                         pixelAlign: profile.vogeAlign,
+                                         initialSize: .init(width: profile.vogeWidth,
+                                                            height: profile.vogeHeight,
+                                                            fps: profile.fps),
+                                         log: onLog)
+                        : PxcConnection(localIP: attemptAddress, targetIP: targetAddress,
+                                        phone: phone, dashboard: profile.label,
+                                        identityProvider: identityProvider,
+                                        discoversEasyConn: profile.discoversEasyConn,
+                                        variant: profile.pxcVariant,
+                                        packageOverride: profile.packageOverride, log: onLog)
                     guard installConnection(conn) else { break }
                     do {
                         try conn.start()
@@ -169,7 +185,7 @@ final class CfmotoOutput {
                             encodeHeight = size.height
                             // 极核逻辑：用仪表报的 fps，码率按 2.5 Mbit/s @25 FPS 线性换算。
                             // 例：仪表报 25 → 2.5 Mbit/s，报 30 → 3.0 Mbit/s。
-                            effectiveFps = profile == .fiveInch ? size.fps : profile.fps
+                            effectiveFps = (profile == .fiveInch || profile.voge) ? size.fps : profile.fps
                             effectiveBitrate = profile == .fiveInch ? CfmotoProfile.bitrate(for: size.fps) : profile.bitrate
                             encoder?.invalidate()
                             encoder = nil
@@ -276,8 +292,8 @@ final class CfmotoOutput {
             return true
         }
 
-        private func installConnection(_ next: PxcConnection) -> Bool {
-            let previous: PxcConnection? = lock.withLock {
+        private func installConnection(_ next: any InstrumentVideoSession) -> Bool {
+            let previous: (any InstrumentVideoSession)? = lock.withLock {
                 guard !cancelled else { return nil }
                 let old = connection
                 connection = next
@@ -287,14 +303,14 @@ final class CfmotoOutput {
             return active
         }
 
-        private func clearConnection(_ target: PxcConnection) {
+        private func clearConnection(_ target: any InstrumentVideoSession) {
             lock.withLock {
                 if connection === target { connection = nil }
             }
         }
 
         private func closeCurrentConnection() {
-            let current = lock.withLock { () -> PxcConnection? in
+            let current = lock.withLock { () -> (any InstrumentVideoSession)? in
                 let old = connection
                 connection = nil
                 return old
@@ -312,7 +328,7 @@ final class CfmotoOutput {
         }
 
         func cancel() {
-            let current = lock.withLock { () -> PxcConnection? in
+            let current = lock.withLock { () -> (any InstrumentVideoSession)? in
                 cancelled = true
                 let old = connection
                 connection = nil
